@@ -42,7 +42,7 @@ class LinuxPageLink final
  public:
   struct Config
   {
-    const char* uio_name{"guidance-pages"};
+    const char* uio_name{"rtos-pages"};
     const char* map_name{"shared"};
     /// Expected page tag; zero disables the check.
     std::uint32_t expect_tag{0u};
