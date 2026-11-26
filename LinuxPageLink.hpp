@@ -67,7 +67,7 @@ class LinuxPageLink final
             config_.rx_enabled
                 ? LibXR::Topic::FindOrCreate<PageTelemetryFrame>(telemetry.name,
                                                                  &telemetry_domain_)
-                : LibXR::Topic{}),
+                : nullptr),
         mailbox_(config_.cmdqu_device)
   {
     if (OpenPage() != LibXR::PageOpenStatus::OK || !mailbox_.Ready())
@@ -253,12 +253,7 @@ class LinuxPageLink final
       return LibXR::ErrorCode::BUSY;
     }
 
-    const LibXR::ErrorCode err = mailbox_.SendDoorbell(seq_out);
-    if (err != LibXR::ErrorCode::OK)
-    {
-      ++failed_;
-      return err;
-    }
+    mailbox_.View().Signal();
     ++sent_;
     return LibXR::ErrorCode::OK;
   }
@@ -319,7 +314,7 @@ class LinuxPageLink final
 
     for (;;)
     {
-      const LibXR::ErrorCode waited = self->mailbox_.WaitEvent(0xFFFFFFFFu);
+      const LibXR::ErrorCode waited = self->mailbox_.View().Wait(0xFFFFFFFFu);
       if (waited == LibXR::ErrorCode::TIMEOUT)
       {
         continue;
