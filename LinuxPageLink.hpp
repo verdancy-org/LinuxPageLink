@@ -117,8 +117,19 @@ class LinuxPageLink final
 
   [[nodiscard]] LibXR::PageOpenStatus OpenPage()
   {
-    const LibXR::PageOpenStatus opened = LibXR::OpenPage(
-        config_.uio_name, config_.map_name, config_.expect_tag, &mapping_, &layout_);
+    const long os_page = ::sysconf(_SC_PAGESIZE);
+    mapping_ = LibXR::UIOMapping::OpenNamed(
+        config_.uio_name, config_.map_name, 1u,
+        os_page > 0 ? static_cast<std::size_t>(os_page) : 0u);
+    if (!mapping_)
+    {
+      XR_LOG_ERROR("[linux-page-link] %s: %s (map \"%s\")\n", config_.uio_name,
+                   LibXR::OpenName(LibXR::PageOpenStatus::NO_MAPPING), config_.map_name);
+      return LibXR::PageOpenStatus::NO_MAPPING;
+    }
+    const auto* header = reinterpret_cast<const LibXR::PageHeader*>(mapping_.Data());
+    const LibXR::PageOpenStatus opened =
+        LibXR::CheckPageHeader(*header, mapping_.Size(), config_.expect_tag, &layout_);
     if (opened != LibXR::PageOpenStatus::OK)
     {
       XR_LOG_ERROR("[linux-page-link] %s: %s (map \"%s\")\n", config_.uio_name,
