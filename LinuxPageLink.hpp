@@ -15,6 +15,7 @@ depends: []
 #include <memory>
 #include <new>
 
+#include "GuidanceMessages.hpp"
 #include "latest_snapshot.hpp"
 #include "libxr.hpp"
 #include "linux_cmdqu.hpp"
@@ -51,11 +52,7 @@ class LinuxPageLink final
     bool rx_enabled{true};
   };
 
-  struct TopicConfig
-  {
-    const char* name;
-    const char* domain = "libxr_def_domain";
-  };
+  using TopicConfig = Guidance::TopicConfig;
 
   explicit LinuxPageLink(
       const Config& config,
