@@ -3,7 +3,8 @@
 // clang-format off
 /* === MODULE MANIFEST V2 ===
 module_description: Linux 侧双向共享页链路：一次映射共享页与 cmdqu，同时承载遥测发布与指令发送
-depends: []
+depends:
+  - verdancy-org/GuidanceContract@same-or-dev
 === END MANIFEST === */
 // clang-format on
 
@@ -11,15 +12,19 @@ depends: []
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
+#include <thread>
 
 #include "GuidanceMessages.hpp"
 #include "latest_snapshot.hpp"
 #include "libxr.hpp"
 #include "linux_cmdqu.hpp"
 #include "linux_mapping.hpp"
+#include "page_view.hpp"
 #include "shared_page_impl.hpp"
 
 /// @brief One telemetry slot, moved out of the page.
@@ -45,8 +50,11 @@ class LinuxPageLink final
   {
     const char* uio_name{"rtos-pages"};
     const char* map_name{"shared"};
-    /// Expected page tag; zero disables the check.
-    std::uint32_t expect_tag{0u};
+    /// Expected page tag. Defaults to the contract this binary was built
+    /// against: a hand-written copy here is what let the Linux side expect 8
+    /// while a newer firmware wrote 9, and the mismatch only surfaced at start-up
+    /// as a parked process. Zero disables the check.
+    std::uint32_t expect_tag{Guidance::WIRE_TAG};
     const char* cmdqu_device{"/dev/cvi-rtos-cmdqu"};
     bool tx_enabled{true};
     bool rx_enabled{true};
@@ -73,7 +81,16 @@ class LinuxPageLink final
       {
         XR_LOG_ERROR("[linux-page-link] cannot open %s\n", config_.cmdqu_device);
       }
-      libxr_fatal_error(__FILE__, __LINE__, false);
+      // A page or mailbox that does not match this binary is a deploy skew, not
+      // something this process can recover from in place. Parking here keeps the
+      // service `active` forever, which defeats `Restart=on-failure`,
+      // `StartLimitBurst` and the RTOS boot guard -- all three assume the process
+      // exits. Say why and exit, so systemd retries and then quarantines.
+      std::fprintf(stderr,
+                   "[linux-page-link] no usable page link; this binary expects "
+                   "WIRE_TAG %u\n",
+                   static_cast<unsigned>(Guidance::WIRE_TAG));
+      std::_Exit(EXIT_FAILURE);
     }
 
     if (config_.tx_enabled)
@@ -124,36 +141,35 @@ class LinuxPageLink final
                    LibXR::OpenName(LibXR::PageOpenStatus::NO_MAPPING), config_.map_name);
       return LibXR::PageOpenStatus::NO_MAPPING;
     }
-    const auto* header = reinterpret_cast<const LibXR::PageHeader*>(mapping_.Data());
-    const LibXR::PageOpenStatus opened =
-        LibXR::CheckPageHeader(*header, mapping_.Size(), config_.expect_tag, &layout_);
-    if (opened != LibXR::PageOpenStatus::OK)
+    const LibXR::PageView<LibXR::NoCoherence> view(mapping_.Data(), mapping_.Size());
+    const LibXR::PageMagicStatus magic = view.Check();
+    if (magic != LibXR::PageMagicStatus::FORMATTED)
     {
       XR_LOG_ERROR("[linux-page-link] %s: %s (map \"%s\")\n", config_.uio_name,
-                   LibXR::OpenName(opened), config_.map_name);
-      return opened;
+                   LibXR::MagicName(magic), config_.map_name);
+      if (magic == LibXR::PageMagicStatus::UNFORMATTED)
+      {
+        return LibXR::PageOpenStatus::COLD_PAGE;
+      }
+      return magic == LibXR::PageMagicStatus::FOREIGN
+                 ? LibXR::PageOpenStatus::FOREIGN_PAGE
+                 : LibXR::PageOpenStatus::SIZE_MISMATCH;
+    }
+    layout_ = view.Layout();
+    if (config_.expect_tag != 0u && layout_.tag != config_.expect_tag)
+    {
+      XR_LOG_ERROR("[linux-page-link] %s: tag %u != expected %u\n", config_.uio_name,
+                   layout_.tag, config_.expect_tag);
+      return LibXR::PageOpenStatus::TAG_MISMATCH;
     }
 
     if (config_.rx_enabled)
     {
-      if (layout_.sample_size > sizeof(PageTelemetryFrame::slot))
+      if (layout_.sample_size > sizeof(PageTelemetryFrame::slot) ||
+          layout_.slot_count == 0u)
       {
         XR_LOG_ERROR("[linux-page-link] %s: slot of %u B does not fit the frame\n",
                      mapping_.DevicePath(), layout_.sample_size);
-        return LibXR::PageOpenStatus::SIZE_MISMATCH;
-      }
-
-      const std::uint64_t ring_end =
-          static_cast<std::uint64_t>(LibXR::telemetry_offset()) +
-          static_cast<std::uint64_t>(layout_.sample_size) * layout_.slot_count +
-          2u * sizeof(std::uint32_t);
-      if (layout_.slot_count == 0u || ring_end > layout_.page_size)
-      {
-        XR_LOG_ERROR(
-            "[linux-page-link] %s: ring does not fit the page (%u slots of %u B, page "
-            "%u)\n",
-            mapping_.DevicePath(), layout_.slot_count, layout_.sample_size,
-            layout_.page_size);
         return LibXR::PageOpenStatus::SIZE_MISMATCH;
       }
 
@@ -176,10 +192,7 @@ class LinuxPageLink final
     {
       payload_bytes_ = layout_.payload_size;
       region_offset_ = layout_.region_offset;
-      if (payload_bytes_ > MAX_PAYLOAD_BYTES ||
-          static_cast<std::size_t>(region_offset_) + payload_bytes_ +
-                  2u * sizeof(std::uint32_t) >
-              mapping_.Size())
+      if (payload_bytes_ > MAX_PAYLOAD_BYTES)
       {
         XR_LOG_ERROR(
             "[linux-page-link] page geometry is not usable: region %u payload %u\n",
@@ -254,7 +267,16 @@ class LinuxPageLink final
 
   [[nodiscard]] LibXR::ErrorCode SendBlocking(const void* payload)
   {
-    const std::uint32_t seq_out = command_region_.Write(payload);
+    std::uint32_t seq_out = 0u;
+    for (std::uint32_t attempt = 0u; attempt < 8u; ++attempt)
+    {
+      seq_out = command_region_.Write(payload);
+      if (seq_out != 0u)
+      {
+        break;
+      }
+      std::this_thread::yield();
+    }
     if (seq_out == 0u)
     {
       ++failed_;
