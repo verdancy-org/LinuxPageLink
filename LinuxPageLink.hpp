@@ -37,6 +37,9 @@ struct PageTelemetryFrame
   std::uint8_t slot[64];     ///< Opaque slot bytes.
 };
 
+static_assert(sizeof(PageTelemetryFrame::slot) >= sizeof(Guidance::TelemetrySlot),
+              "PageTelemetryFrame::slot must hold one framed TelemetrySlot");
+
 /// @brief Bidirectional shared-page link on Linux, symmetric to `PageLink` on the little core.
 ///
 /// Opens the UIO shared page and `/dev/cvi-rtos-cmdqu` once, then runs:
@@ -75,23 +78,26 @@ class LinuxPageLink final
                 : nullptr),
         mailbox_(config_.cmdqu_device)
   {
-    if (OpenPage() != LibXR::PageOpenStatus::OK || !mailbox_.Ready())
+    const LibXR::PageOpenStatus page_status = OpenPage();
+    const bool mailbox_ready = mailbox_.Ready();
+    if (page_status != LibXR::PageOpenStatus::OK || !mailbox_ready)
     {
-      if (!mailbox_.Ready())
+      slots_.reset();
+      mapping_ = {};
+      if (!mailbox_ready)
       {
         XR_LOG_ERROR("[linux-page-link] cannot open %s\n", config_.cmdqu_device);
       }
-      // A page or mailbox that does not match this binary is a deploy skew, not
-      // something this process can recover from in place. Parking here keeps the
-      // service `active` forever, which defeats `Restart=on-failure`,
-      // `StartLimitBurst` and the RTOS boot guard -- all three assume the process
-      // exits. Say why and exit, so systemd retries and then quarantines.
-      std::fprintf(stderr,
-                   "[linux-page-link] no usable page link; this binary expects "
-                   "WIRE_TAG %u\n",
-                   static_cast<unsigned>(Guidance::WIRE_TAG));
-      std::_Exit(EXIT_FAILURE);
+      // A Linux-only image has no C906L to format the shared page and no
+      // producer for telemetry.  The camera, detector, RTSP and recording do
+      // not need this link; keep the process alive and leave it detached.
+      XR_LOG_WARN(
+          "[linux-page-link] no usable C906L link (page=%s, mailbox=%s); "
+          "continuing without shared-page telemetry/commands\n",
+          LibXR::OpenName(page_status), mailbox_ready ? "ready" : "unavailable");
+      return;
     }
+    enabled_ = true;
 
     if (config_.tx_enabled)
     {
@@ -112,6 +118,7 @@ class LinuxPageLink final
 
   void OnMonitor()
   {
+    if (!enabled_) return;
     XR_LOG_INFO(
         "[linux-page-link] rx(samples=%llu dropped=%llu busy=%llu) "
         "tx(sent=%u failed=%u queued=%u)\n",
@@ -123,6 +130,8 @@ class LinuxPageLink final
 
  private:
   static constexpr std::size_t MAX_PAYLOAD_BYTES = 64u;
+  static_assert(MAX_PAYLOAD_BYTES >= sizeof(Guidance::Command),
+                "MAX_PAYLOAD_BYTES must hold one Guidance::Command");
 
   struct SnapshotSlot
   {
@@ -165,7 +174,8 @@ class LinuxPageLink final
 
     if (config_.rx_enabled)
     {
-      if (layout_.sample_size > sizeof(PageTelemetryFrame::slot) ||
+      if (layout_.sample_size == 0u ||
+          layout_.sample_size > sizeof(PageTelemetryFrame::slot) ||
           layout_.slot_count == 0u)
       {
         XR_LOG_ERROR("[linux-page-link] %s: slot of %u B does not fit the frame\n",
@@ -192,7 +202,7 @@ class LinuxPageLink final
     {
       payload_bytes_ = layout_.payload_size;
       region_offset_ = layout_.region_offset;
-      if (payload_bytes_ > MAX_PAYLOAD_BYTES)
+      if (payload_bytes_ == 0u || payload_bytes_ > MAX_PAYLOAD_BYTES)
       {
         XR_LOG_ERROR(
             "[linux-page-link] page geometry is not usable: region %u payload %u\n",
@@ -226,10 +236,10 @@ class LinuxPageLink final
     }
 
     void (*forward)(bool, LinuxPageLink*, const LibXR::Topic::RawMessageView&) =
-        [](bool /*in_isr*/, LinuxPageLink* self,
+        [](bool in_isr, LinuxPageLink* self,
            const LibXR::Topic::RawMessageView& message)
     {
-      ASSERT(message.payload.size_ == self->payload_bytes_);
+      REQUIRE_FROM_CALLBACK(message.payload.size_ == self->payload_bytes_, in_isr);
       self->Send(message.payload.addr_);
     };
     command_callback_ = LibXR::Topic::Callback::Create(forward, this);
@@ -245,7 +255,10 @@ class LinuxPageLink final
     std::memcpy(next.bytes.data(), payload, payload_bytes_);
     snapshot_.Store(next);
     ++queued_;
-    tx_semaphore_.Post();
+    if (!tx_pending_.exchange(true, std::memory_order_acq_rel))
+    {
+      tx_semaphore_.Post();
+    }
   }
 
   static void TxThread(LinuxPageLink* self)
@@ -257,6 +270,7 @@ class LinuxPageLink final
       {
         continue;
       }
+      self->tx_pending_.store(false, std::memory_order_release);
       if (!self->snapshot_.LoadLatest(tx_slot))
       {
         continue;
@@ -283,7 +297,12 @@ class LinuxPageLink final
       return LibXR::ErrorCode::BUSY;
     }
 
-    mailbox_.View().Signal();
+    const LibXR::ErrorCode signaled = mailbox_.SendNotify();
+    if (signaled != LibXR::ErrorCode::OK)
+    {
+      ++failed_;
+      return signaled;
+    }
     ++sent_;
     return LibXR::ErrorCode::OK;
   }
@@ -303,8 +322,22 @@ class LinuxPageLink final
         telemetry_core_.Since(last_head_, slots_.get(), capacity_, &range);
     if (moved == LibXR::ErrorCode::EMPTY)
     {
+      if (range.dropped > 0u && telemetry_core_.Latest(slots_.get()))
+      {
+        PageTelemetryFrame frame{};
+        frame.head = range.next;
+        frame.gap = range.dropped > 1u ? (range.dropped - 1u) : 0u;
+        frame.slot_bytes = static_cast<std::uint16_t>(layout_.sample_size);
+        std::memcpy(frame.slot, slots_.get(), layout_.sample_size);
+        LibXR::Topic(telemetry_topic_).Publish(frame);
+        ++published_;
+        dropped_ += frame.gap;
+      }
+      else
+      {
+        dropped_ += range.dropped;
+      }
       last_head_ = range.next;
-      dropped_ += range.dropped;
       return;
     }
 
@@ -344,7 +377,7 @@ class LinuxPageLink final
 
     for (;;)
     {
-      const LibXR::ErrorCode waited = self->mailbox_.View().Wait(0xFFFFFFFFu);
+      const LibXR::ErrorCode waited = self->mailbox_.View().Wait(UINT32_MAX);
       if (waited == LibXR::ErrorCode::TIMEOUT)
       {
         continue;
@@ -353,6 +386,7 @@ class LinuxPageLink final
       {
         XR_LOG_ERROR("[linux-page-link] wait event failed: %d\n",
                      static_cast<int>(waited));
+        self->enabled_.store(false, std::memory_order_release);
         return;
       }
       self->PublishRange();
@@ -362,11 +396,12 @@ class LinuxPageLink final
   Config config_;
   LibXR::Topic::Domain telemetry_domain_;
   LibXR::Topic telemetry_topic_{};
+  std::atomic<bool> enabled_{false};
+  std::atomic<bool> tx_pending_{false};
   LibXR::UIOMapping mapping_{};
   LibXR::PageLayout layout_{};
   LibXR::CmdquMailbox mailbox_;
 
-  // RX state
   LibXR::TelemetryCore<LibXR::NoCoherence> telemetry_core_;
   std::uint32_t last_head_{};
   std::unique_ptr<std::uint8_t[]> slots_{};
@@ -376,7 +411,6 @@ class LinuxPageLink final
   std::atomic<std::uint64_t> busy_{0u};
   LibXR::Thread rx_thread_{};
 
-  // TX state
   std::uint32_t region_offset_{0u};
   std::uint32_t payload_bytes_{0u};
   LibXR::ReferenceCore<LibXR::NoCoherence> command_region_;
