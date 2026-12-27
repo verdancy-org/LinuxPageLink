@@ -34,7 +34,7 @@ struct PageTelemetryFrame
   std::uint32_t gap;         ///< Slots overwritten before it (only first frame of a range).
   std::uint16_t slot_bytes;  ///< Valid bytes in `slot`.
   std::uint16_t reserved{};
-  std::uint8_t slot[64];     ///< Opaque slot bytes.
+  std::uint8_t slot[sizeof(Guidance::TelemetrySlot)];  ///< Opaque slot bytes.
 };
 
 static_assert(sizeof(PageTelemetryFrame::slot) >= sizeof(Guidance::TelemetrySlot),
